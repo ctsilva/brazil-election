@@ -1,0 +1,556 @@
+---
+title: "Brazil 2026 Election: Data Preparation"
+subtitle: "From TSE and IBGE downloads to DuckDB and Parquet, ready for D3"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+jupyter: python3
+execute:
+  cache: false
+  warning: false
+---
+
+This notebook records how the raw election and geography files are turned into
+small, clean tables for the interactive maps. Every step is idempotent: files
+that already exist are not downloaded or unpacked again.
+
+Run it from the project root with `uv run quarto render notebooks/01-data-preparation.qmd`.
+
+Two sources are used:
+
+- **TSE** (Tribunal Superior Eleitoral): vote counts, from the open data CDN.
+- **IBGE** (Instituto Brasileiro de Geografia e Estatística): boundaries of the
+  country, the 5 macro-regions, the 27 states and the 5,572 municipalities.
+
+## Setup
+
+```{python}
+import zipfile
+from pathlib import Path
+
+import duckdb
+import requests
+
+ROOT = Path.cwd()
+if ROOT.name == "notebooks":
+    ROOT = ROOT.parent
+
+RAW = ROOT / "raw"          # downloads, untouched (ignored by git)
+DATA = ROOT / "data"        # derived tables (ignored by git)
+for d in (RAW / "tse", RAW / "geo", DATA):
+    d.mkdir(parents=True, exist_ok=True)
+
+TSE = "https://cdn.tse.jus.br/estatistica/sead/odsele"
+IBGE = ("https://geoftp.ibge.gov.br/organizacao_do_territorio/"
+        "malhas_territoriais/malhas_municipais/municipio_2022/Brasil/BR")
+
+con = duckdb.connect(str(DATA / "election.duckdb"))
+con.sql("INSTALL spatial; LOAD spatial")
+con.sql("SET geometry_always_xy = true")  # lon/lat order when writing GeoJSON
+duckdb.__version__
+```
+
+## Download helpers
+
+The TSE re-publishes files at the same URL, so we compare the remote
+`Content-Length` and `Last-Modified` with what is on disk. When round 2 is
+published, re-running the notebook picks up the new files.
+
+```{python}
+def fetch(url: str, dest: Path) -> bool:
+    """Download url to dest unless an identical file is already there.
+
+    Returns True when a download happened.
+    """
+    head = requests.head(url, allow_redirects=True, timeout=60)
+    head.raise_for_status()
+    size = int(head.headers.get("content-length", -1))
+    if dest.exists() and dest.stat().st_size == size:
+        return False
+    with requests.get(url, stream=True, timeout=600) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    return True
+
+
+def unpack(zip_path: Path, only: str | None = None) -> Path:
+    """Unpack into a directory named after the archive, one per archive.
+
+    `only` limits extraction to one member; the candidate archive holds a
+    3 GB file for every state, and we only need the national one.
+    A member is extracted again when the archive is newer than the file on
+    disk, so a re-published zip does not leave a stale CSV behind.
+    """
+    out = zip_path.with_suffix("")
+    with zipfile.ZipFile(zip_path) as z:
+        for m in z.namelist():
+            if only and m != only:
+                continue
+            target = out / m
+            if not target.exists() or target.stat().st_mtime < zip_path.stat().st_mtime:
+                z.extract(m, out)
+    return out
+```
+
+## TSE vote counts
+
+The national files (`_BR`) hold the presidential race for the whole country,
+overseas votes included (state `ZZ`). The state files hold governor, senator
+and deputies, so they are not needed for the presidential maps.
+
+| Dataset | Grain | Used for |
+|---|---|---|
+| `votacao_secao_2026_BR` | voting section | the finest-grain table |
+| `votacao_candidato_munzona_2026` (`_BR.csv`) | municipality and zone | candidate totals |
+| `detalhe_votacao_munzona_2026` (`_BR.csv`) | municipality and zone | turnout, abstention, blank and null |
+
+```{python}
+tse_files = {
+    "votacao_secao_2026_BR": f"{TSE}/votacao_secao/votacao_secao_2026_BR.zip",
+    "votacao_candidato_munzona_2026": f"{TSE}/votacao_candidato_munzona/votacao_candidato_munzona_2026.zip",
+    "detalhe_votacao_munzona_2026": f"{TSE}/detalhe_votacao_munzona/detalhe_votacao_munzona_2026.zip",
+}
+tse_dirs = {}
+for name, url in tse_files.items():
+    z = RAW / "tse" / f"{name}.zip"
+    print(f"{name}: {'downloaded' if fetch(url, z) else 'up to date'}")
+    tse_dirs[name] = unpack(z, only=f"{name}.csv" if name.endswith("_BR") else
+                            f"{name}_BR.csv")
+```
+
+### Look at the raw layout
+
+The files are `;`-delimited, quoted and encoded as latin-1. The same schema is
+used for every round, with `NR_TURNO` telling them apart.
+
+```{python}
+section_csv = tse_dirs["votacao_secao_2026_BR"] / "votacao_secao_2026_BR.csv"
+con.sql(f"""
+    DESCRIBE SELECT * FROM read_csv('{section_csv}',
+        delim=';', quote='"', encoding='latin-1', sample_size=100000)
+""").show(max_rows=40)
+```
+
+Special values in `NR_VOTAVEL`: `95` is a blank vote and `96` a null vote. Every
+other value is a candidate number, except `28`, whose votes the TSE report counts as null
+(see the comment in the query). We keep those as rows and label them.
+
+```{python}
+con.sql(f"""
+    SELECT NR_TURNO, DS_CARGO, count(*) AS rows, count(DISTINCT SG_UF) AS ufs
+    FROM read_csv('{section_csv}', delim=';', quote='"', encoding='latin-1')
+    GROUP BY ALL
+""").show()
+```
+
+## Convert to Parquet
+
+One conversion pass per table. Parquet is typed, compressed and fast for
+DuckDB. Only the columns the maps need are kept, and the votes are cast to
+integers. `ORDER BY` keeps related rows together, which helps compression and
+later filters.
+
+```{python}
+def to_parquet(sql: str, out: Path) -> None:
+    con.sql(f"COPY ({sql}) TO '{out}' (FORMAT parquet, COMPRESSION zstd)")
+
+
+to_parquet(f"""
+    SELECT NR_TURNO::INT AS turno,
+           SG_UF AS uf,
+           CD_MUNICIPIO::INT AS cd_tse,
+           NM_MUNICIPIO AS municipio,
+           NR_ZONA::INT AS zona,
+           NR_SECAO::INT AS secao,
+           -- 28 (Leonardo Alves de Araujo, round 1: 5,246 votes) has no candidate row and
+           -- the official report counts these votes as null, so we do the same.
+           CASE WHEN NR_VOTAVEL = 28 THEN 96 ELSE NR_VOTAVEL::INT END AS numero,
+           CASE WHEN NR_VOTAVEL = 28 THEN 'VOTO NULO' ELSE NM_VOTAVEL END AS nome,
+           QT_VOTOS::INT AS votos
+    FROM read_csv('{section_csv}', delim=';', quote='"', encoding='latin-1')
+    WHERE DS_CARGO = 'Presidente'
+    ORDER BY turno, uf, cd_tse, zona, secao
+""", DATA / "section.parquet")
+
+cand_csv = tse_dirs["votacao_candidato_munzona_2026"] / "votacao_candidato_munzona_2026_BR.csv"
+to_parquet(f"""
+    SELECT NR_TURNO::INT AS turno, SG_UF AS uf, CD_MUNICIPIO::INT AS cd_tse,
+           NM_MUNICIPIO AS municipio, NR_ZONA::INT AS zona,
+           NR_CANDIDATO::INT AS numero, NM_URNA_CANDIDATO AS nome,
+           SG_PARTIDO AS partido, QT_VOTOS_NOMINAIS::INT AS votos
+    FROM read_csv('{cand_csv}', delim=';', quote='"', encoding='latin-1')
+    WHERE DS_CARGO = 'Presidente'
+""", DATA / "candidate_munzona.parquet")
+
+det_csv = tse_dirs["detalhe_votacao_munzona_2026"] / "detalhe_votacao_munzona_2026_BR.csv"
+to_parquet(f"""
+    SELECT NR_TURNO::INT AS turno, SG_UF AS uf, CD_MUNICIPIO::INT AS cd_tse,
+           NM_MUNICIPIO AS municipio, NR_ZONA::INT AS zona,
+           QT_APTOS::INT AS aptos, QT_COMPARECIMENTO::INT AS comparecimento,
+           QT_ABSTENCOES::INT AS abstencoes, QT_VOTOS_NOMINAIS_VALIDOS::INT AS nominais,
+           QT_VOTOS_BRANCOS::INT AS brancos, QT_VOTOS_NULOS::INT AS nulos
+    FROM read_csv('{det_csv}', delim=';', quote='"', encoding='latin-1')
+    WHERE DS_CARGO = 'Presidente'
+""", DATA / "detail_munzona.parquet")
+
+for t in ("section", "candidate_munzona", "detail_munzona"):
+    p = DATA / f"{t}.parquet"
+    n = con.sql(f"SELECT count(*) FROM '{p}'").fetchall()[0][0]
+    print(f"{t:20s} {n:>10,} rows  {p.stat().st_size / 1e6:7.1f} MB")
+```
+
+## Check: which rounds do we have?
+
+When the TSE publishes round 2, `turno` will contain 1 and 2 and everything
+below keeps working.
+
+```{python}
+con.sql(f"""
+    SELECT turno, count(*) AS section_rows, sum(votos) AS votes
+    FROM '{DATA / "section.parquet"}' GROUP BY turno ORDER BY turno
+""").show()
+```
+
+## Validate: sections add up to municipalities
+
+The same votes appear at two grains. The totals must match. A mismatch would
+mean a parsing or filtering mistake.
+
+```{python}
+con.sql(f"""
+    WITH s AS (
+        SELECT turno, sum(votos) AS v FROM '{DATA / "section.parquet"}'
+        GROUP BY turno),
+    c AS (
+        SELECT turno, sum(votos) AS v FROM '{DATA / "candidate_munzona.parquet"}'
+        GROUP BY turno)
+    SELECT turno, s.v AS from_sections, c.v AS from_munzona_candidates,
+           s.v - c.v AS difference
+    FROM s JOIN c USING (turno)
+""").show()
+```
+
+The section file also contains blank and null votes (numbers 95 and 96), while
+the candidate file only has nominal votes. So we compare like with like.
+
+```{python}
+con.sql(f"""
+    WITH s AS (
+        SELECT turno, sum(votos) AS v FROM '{DATA / "section.parquet"}'
+        WHERE numero NOT IN (95, 96) GROUP BY turno),
+    c AS (
+        SELECT turno, sum(votos) AS v FROM '{DATA / "candidate_munzona.parquet"}'
+        GROUP BY turno)
+    SELECT turno, s.v AS nominal_from_sections, c.v AS nominal_from_munzona,
+           s.v - c.v AS difference
+    FROM s JOIN c USING (turno)
+""").show()
+```
+
+## Municipality-level results
+
+This is the small table the maps will load: one row per municipality, round and
+candidate (about 5,600 municipalities times the number of candidates).
+
+```{python}
+con.sql(f"""
+    CREATE OR REPLACE TABLE muni_votes AS
+    SELECT turno, uf, cd_tse, any_value(municipio) AS municipio,
+           numero, any_value(nome) AS nome, sum(votos) AS votos
+    FROM '{DATA / "section.parquet"}'
+    GROUP BY turno, uf, cd_tse, numero
+""")
+con.sql("SELECT count(*) AS rows, count(DISTINCT cd_tse) AS municipalities FROM muni_votes").show()
+con.sql("SELECT * FROM muni_votes ORDER BY votos DESC LIMIT 5").show()
+```
+
+## Geography from IBGE
+
+Four shapefiles at four levels of detail, all from the 2022 territorial grid.
+DuckDB's `spatial` extension reads them straight from the zip.
+
+```{python}
+geo_files = ["BR_Pais_2022", "BR_Regioes_2022", "BR_UF_2022", "BR_Municipios_2022"]
+for name in geo_files:
+    print(f"{name}: {'downloaded' if fetch(f'{IBGE}/{name}.zip', RAW / 'geo' / f'{name}.zip') else 'up to date'}")
+```
+
+```{python}
+def shp(name: str) -> str:
+    return f"st_read('/vsizip/{RAW / 'geo' / (name + '.zip')}')"
+
+for name in geo_files:
+    print("\n" + name)
+    con.sql(f"SELECT * EXCLUDE geom FROM {shp(name)} LIMIT 3").show()
+```
+
+### Simplify and export as GeoJSON
+
+Full-resolution municipal boundaries are far too heavy for a web page. We
+simplify with a tolerance in degrees (about 1 km at 0.01), which is invisible at
+national zoom, and keep only the attributes we need. Simplification is applied
+per feature, so neighbouring borders can show tiny gaps. If that is visible, a
+topology-preserving tool such as `mapshaper` or TopoJSON is the next step.
+
+```{python}
+def export_geojson(sql: str, out: Path) -> None:
+    con.sql(f"""
+        COPY ({sql}) TO '{out}'
+        WITH (FORMAT GDAL, DRIVER 'GeoJSON', SRS 'EPSG:4326',
+              LAYER_CREATION_OPTIONS 'COORDINATE_PRECISION=4')
+    """)
+
+levels = {
+    "country":      (f"SELECT 'BR' AS id, 'Brasil' AS name, ST_SimplifyPreserveTopology(geom, 0.02) AS geom FROM {shp('BR_Pais_2022')}", 0.02),
+    "regions":      (f"SELECT NM_REGIAO AS id, NM_REGIAO AS name, ST_SimplifyPreserveTopology(geom, 0.02) AS geom FROM {shp('BR_Regioes_2022')}", 0.02),
+    "states":       (f"SELECT SIGLA_UF AS id, NM_UF AS name, CD_UF AS cd_ibge, NM_REGIAO AS region, ST_SimplifyPreserveTopology(geom, 0.01) AS geom FROM {shp('BR_UF_2022')}", 0.01),
+    "municipalities": (f"SELECT CD_MUN AS cd_ibge, NM_MUN AS name, SIGLA_UF AS uf, ST_SimplifyPreserveTopology(geom, 0.01) AS geom FROM {shp('BR_Municipios_2022')}", 0.01),
+}
+for name, (sql, _) in levels.items():
+    out = DATA / f"{name}.geojson"
+    export_geojson(sql, out)
+    print(f"{name:15s} {out.stat().st_size / 1e6:6.1f} MB")
+```
+
+## Crosswalk: TSE code to IBGE code
+
+TSE and IBGE number municipalities differently (TSE: 5 digits, IBGE: 7 digits).
+The shared keys are the state and the municipality name. We normalise names
+(upper case, no accents, no punctuation) and join.
+
+```{python}
+con.sql(f"""
+    CREATE OR REPLACE TABLE ibge_muni AS
+    SELECT CD_MUN AS cd_ibge, NM_MUN AS name, SIGLA_UF AS uf FROM {shp('BR_Municipios_2022')}
+""")
+
+NORM = "regexp_replace(upper(strip_accents({c})), '[^A-Z0-9]', '', 'g')"
+
+# Names that differ between the two agencies: spelling variants, one rename
+# (Boa Saude -> Januario Cicco) and apostrophes. Keyed by (uf, TSE name).
+OVERRIDES = {
+    ("GO", "BOM JESUS"): "5203500",                   # Bom Jesus de Goiás
+    ("MG", "DONA EUSÉBIA"): "3122900",                # Dona Euzébia
+    ("MG", "SÃO THOMÉ DAS LETRAS"): "3165206",        # São Tomé das Letras
+    ("MT", "SANTO ANTÔNIO DO LEVERGER"): "5107800",   # Santo Antônio de Leverger
+    ("PA", "ELDORADO DOS CARAJÁS"): "1502954",        # Eldorado do Carajás
+    ("PR", "MUNHOZ DE MELLO"): "4116307",             # Munhoz de Melo
+    ("RN", "AREZ"): "2401206",                        # Arês
+    ("RN", "ASSÚ"): "2400208",                        # Açu
+    ("RN", "BOA SAÚDE"): "2405306",                   # renamed Januário Cicco
+    ("RO", "ALVORADA DO OESTE"): "1100346",           # Alvorada D'Oeste
+    ("RO", "ESPIGÃO DO OESTE"): "1100098",            # Espigão D'Oeste
+    ("SE", "AMPARO DE SÃO FRANCISCO"): "2800100",     # Amparo do São Francisco
+    ("SE", "GRACCHO CARDOSO"): "2802601",             # Gracho Cardoso
+    ("SP", "SÃO LUÍS DO PARAITINGA"): "3550001",      # São Luiz do Paraitinga
+}
+con.sql("CREATE OR REPLACE TABLE overrides(uf VARCHAR, municipio VARCHAR, cd_ibge VARCHAR)")
+con.executemany("INSERT INTO overrides VALUES (?, ?, ?)",
+                [(uf, m, c) for (uf, m), c in OVERRIDES.items()])
+
+con.sql(f"""
+    CREATE OR REPLACE TABLE crosswalk AS
+    SELECT t.uf, t.cd_tse, t.municipio,
+           coalesce(o.cd_ibge, i.cd_ibge) AS cd_ibge,
+           CASE WHEN o.cd_ibge IS NOT NULL THEN 'override'
+                WHEN i.cd_ibge IS NOT NULL THEN 'name' END AS matched_by
+    FROM (SELECT DISTINCT uf, cd_tse, municipio FROM muni_votes WHERE uf <> 'ZZ') t
+    LEFT JOIN overrides o ON t.uf = o.uf AND t.municipio = o.municipio
+    LEFT JOIN ibge_muni i
+      ON t.uf = i.uf AND {NORM.format(c='t.municipio')} = {NORM.format(c='i.name')}
+""")
+con.sql("""
+    SELECT count(*) AS tse_municipalities,
+           count(*) FILTER (matched_by = 'name') AS by_name,
+           count(*) FILTER (matched_by = 'override') AS by_override,
+           count(*) FILTER (matched_by IS NULL) AS unmatched
+    FROM crosswalk
+""").show()
+```
+
+The crosswalk must be one-to-one: no IBGE code may be used twice.
+
+```{python}
+con.sql("""
+    SELECT count(*) AS duplicated_ibge_codes FROM (
+        SELECT cd_ibge FROM crosswalk WHERE cd_ibge IS NOT NULL
+        GROUP BY cd_ibge HAVING count(*) > 1)
+""").show()
+```
+
+One municipality remains unmatched: Boa Esperança do Norte (MT), which is
+not in IBGE's 2022 grid. It has no polygon yet, so its votes appear in the
+tables but not on the maps.
+
+```{python}
+con.sql("SELECT * FROM crosswalk WHERE cd_ibge IS NULL ORDER BY uf, municipio").show(max_rows=50)
+```
+
+IBGE areas with no TSE counterpart. These are the two lagoons, Lagoa Mirim and
+Lagoa dos Patos, which are not municipalities:
+
+```{python}
+con.sql("""
+    SELECT i.uf, i.name, i.cd_ibge
+    FROM ibge_muni i LEFT JOIN crosswalk c USING (cd_ibge)
+    WHERE c.cd_ibge IS NULL ORDER BY 1, 2
+""").show(max_rows=50)
+```
+
+## Overseas votes
+
+The overseas vote (`ZZ`) has no boundary. It is kept in the vote tables and
+drawn separately in the maps.
+
+```{python}
+con.sql("""
+    SELECT turno, count(DISTINCT cd_tse) AS places, sum(votos) AS votes
+    FROM muni_votes WHERE uf = 'ZZ' GROUP BY turno
+""").show()
+```
+
+## Files the front end will load
+
+```{python}
+con.sql("""
+    CREATE OR REPLACE TABLE muni_votes_ibge AS
+    SELECT v.turno, v.uf, v.cd_tse, c.cd_ibge, v.municipio, v.numero, v.nome, v.votos
+    FROM muni_votes v LEFT JOIN crosswalk c USING (uf, cd_tse)
+""")
+con.sql(f"COPY muni_votes_ibge TO '{DATA / 'muni_votes.parquet'}' (FORMAT parquet, COMPRESSION zstd)")
+
+for p in sorted(DATA.glob("*")):
+    print(f"{p.name:28s} {p.stat().st_size / 1e6:8.1f} MB")
+```
+
+## Round 1 to round 2 shift
+
+One row per municipality with both rounds side by side for the two finalists,
+Lula (13) and Flávio Bolsonaro (22). Shares are of nominal votes (blank and
+null excluded), so in round 2 they are the two-way share. `margin` is Lula
+minus Flávio in percentage points of nominal votes, and `margin_shift` is
+round 2 minus round 1, so positive means the municipality moved towards Lula.
+`other_r1` is the round 1 vote of every other candidate, the pool that was up
+for grabs in round 2.
+
+```{python}
+con.sql("""
+    CREATE OR REPLACE TABLE muni_shift AS
+    WITH t AS (
+        SELECT uf, cd_tse, any_value(cd_ibge) AS cd_ibge,
+               any_value(municipio) AS municipio,
+               sum(votos) FILTER (turno = 1 AND numero = 13) AS lula_r1,
+               sum(votos) FILTER (turno = 2 AND numero = 13) AS lula_r2,
+               sum(votos) FILTER (turno = 1 AND numero = 22) AS flavio_r1,
+               sum(votos) FILTER (turno = 2 AND numero = 22) AS flavio_r2,
+               sum(votos) FILTER (turno = 1 AND numero NOT IN (95, 96)) AS nominal_r1,
+               sum(votos) FILTER (turno = 2 AND numero NOT IN (95, 96)) AS nominal_r2
+        FROM muni_votes_ibge GROUP BY uf, cd_tse),
+    s AS (
+        SELECT *, nominal_r1 - lula_r1 - flavio_r1 AS other_r1,
+               100.0 * (lula_r1 - flavio_r1) / nominal_r1 AS margin_r1,
+               100.0 * (lula_r2 - flavio_r2) / nominal_r2 AS margin_r2
+        FROM t)
+    SELECT *, margin_r2 - margin_r1 AS margin_shift FROM s
+""")
+con.sql(f"COPY muni_shift TO '{DATA / 'muni_shift.parquet'}' (FORMAT parquet, COMPRESSION zstd)")
+
+con.sql("""
+    SELECT count(*) AS municipalities,
+           count(*) FILTER (margin_shift > 0) AS towards_lula,
+           count(*) FILTER (margin_shift < 0) AS towards_flavio,
+           round(median(margin_shift), 2) AS median_shift_pp,
+           count(*) FILTER (margin_r1 > 0 AND margin_r2 < 0) AS flipped_to_flavio,
+           count(*) FILTER (margin_r1 < 0 AND margin_r2 > 0) AS flipped_to_lula
+    FROM muni_shift WHERE uf <> 'ZZ'
+""").show()
+```
+
+Check that the finalists' totals match the state totals used by the maps:
+
+```{python}
+con.sql("""
+    SELECT sum(lula_r2) AS lula_r2, sum(flavio_r2) AS flavio_r2,
+           sum(lula_r1) AS lula_r1, sum(flavio_r1) AS flavio_r1
+    FROM muni_shift
+""").show()
+```
+
+## Export for the web
+
+The maps load static files from `web/data/`: the boundaries and one compact
+results file. State totals come from every TSE municipality (including Boa
+Esperança do Norte, which has no polygon), so they match the official totals.
+
+```{python}
+import json
+
+WEB = ROOT / "web" / "data"
+WEB.mkdir(parents=True, exist_ok=True)
+
+for name in ("country", "regions", "states", "municipalities"):
+    (WEB / f"{name}.geojson").write_bytes((DATA / f"{name}.geojson").read_bytes())
+
+candidates = con.sql(f"""
+    SELECT numero, any_value(nome) AS name, any_value(partido) AS party
+    FROM '{DATA / "candidate_munzona.parquet"}' GROUP BY numero ORDER BY numero
+""").fetchall()
+
+def tally(rows):
+    """rows: (key, turno, numero, votos) -> {key: {turno: {numero: votos}}}"""
+    out = {}
+    for key, turno, numero, votos in rows:
+        out.setdefault(key, {}).setdefault(str(turno), {})[str(numero)] = int(votos)
+    return out
+
+state = tally(con.sql("""
+    SELECT uf, turno, numero, sum(votos) FROM muni_votes GROUP BY ALL
+""").fetchall())
+
+muni = tally(con.sql("""
+    SELECT cd_ibge, turno, numero, sum(votos) FROM muni_votes_ibge
+    WHERE cd_ibge IS NOT NULL GROUP BY ALL
+""").fetchall())
+muni_names = dict(con.sql("SELECT cd_ibge, uf || '|' || municipio FROM crosswalk "
+                          "WHERE cd_ibge IS NOT NULL").fetchall())
+
+def turnout(rows):
+    """rows: (key, turno, aptos, comparecimento) -> {key: {turno: [aptos, comparecimento]}}"""
+    out = {}
+    for key, turno, aptos, comp in rows:
+        out.setdefault(key, {})[str(turno)] = [int(aptos), int(comp)]
+    return out
+
+detail = DATA / "detail_munzona.parquet"
+turnout_state = turnout(con.sql(f"""
+    SELECT uf, turno, sum(aptos), sum(comparecimento) FROM '{detail}' GROUP BY ALL
+""").fetchall())
+turnout_muni = turnout(con.sql(f"""
+    SELECT c.cd_ibge, d.turno, sum(d.aptos), sum(d.comparecimento)
+    FROM '{detail}' d JOIN crosswalk c ON d.uf = c.uf AND d.cd_tse = c.cd_tse
+    WHERE c.cd_ibge IS NOT NULL GROUP BY ALL
+""").fetchall())
+
+results = {
+    "turnos": sorted({int(t) for v in state.values() for t in v}),
+    "candidates": [{"numero": n, "name": nm, "party": pt} for n, nm, pt in candidates],
+    "state": state,
+    "turnout": {"state": turnout_state, "muni": turnout_muni},
+    "muni": {k: {"uf": muni_names[k].split("|")[0],
+                 "name": muni_names[k].split("|", 1)[1], "t": v}
+             for k, v in muni.items()},
+}
+out = WEB / "results.json"
+out.write_text(json.dumps(results, separators=(",", ":"), ensure_ascii=False))
+print(f"results.json {out.stat().st_size / 1e6:.2f} MB; "
+      f"{len(results['muni'])} municipalities, rounds {results['turnos']}")
+```
+
+## Next steps
+
+- Round 2: re-run this notebook after the TSE publishes it.
+- The D3 maps live in `web/` and read `web/data/`.

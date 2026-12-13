@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Brazil 2026 · Autark</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Brazil 2026 presidential election</h1>
+    <p>Built with <b>autk-map</b> (WebGPU map) and <b>autk-plot</b> (linked D3 plots).
+       Double-click a municipality, or brush a plot, and every view follows.</p>
+  </header>
+
+  <main>
+    <section class="map">
+      <canvas></canvas>
+      <button type="button" id="reset-view">Reset view</button>
+    </section>
+
+    <aside>
+      <div class="controls" id="controls"></div>
+
+      <div class="card" id="details"></div>
+
+      <div class="card">
+        <h2 id="histogram-heading"></h2>
+        <p class="hint" id="histogram-hint"></p>
+        <div id="histogram"></div>
+      </div>
+
+      <div class="card">
+        <h2 id="scatter-heading"></h2>
+        <p class="hint" id="scatter-hint"></p>
+        <div id="scatter"></div>
+      </div>
+
+      <div class="card">
+        <h2 id="table-heading"></h2>
+        <p class="hint" id="table-hint"></p>
+        <div id="table"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/main.ts"></script>
+</body>
+</html>

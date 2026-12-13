@@ -1,0 +1,29 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+
+# Raw TSE downloads (large; re-downloadable from the TSE CDN)
+raw/
+
+# Generated data
+*.duckdb
+*.duckdb.wal
+*.parquet
+data/
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# The web app's data is small and is committed
+!web/data/
+!web/data/*.json
+!web/data/*.geojson
+
+# Builds
+dist/

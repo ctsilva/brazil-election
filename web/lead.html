@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Size of lead · Brazil 2026</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js"></script>
+</head>
+<body>
+<header></header>
+<main>
+  <div class="filters" id="filters"></div>
+  <div class="layout">
+    <div><svg id="map" role="img" aria-label="Map of Brazil with circles sized by the winning margin in votes"></svg>
+      <div class="legend" id="legend"></div></div>
+    <aside class="panel" id="summary"></aside>
+  </div>
+  <details><summary>Table view (states)</summary><table id="table"></table></details>
+</main>
+<script type="module" src="lead.js"></script>
+</body>
+</html>

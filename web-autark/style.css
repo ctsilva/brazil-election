@@ -1,0 +1,64 @@
+:root {
+  --bg: #fafaf8; --card: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd;
+  --lula: #b2182b; --flavio: #2166ac; --accent: #1d1d1b;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { display: flex; flex-direction: column; background: var(--bg); color: var(--ink);
+       font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+
+header { padding: 14px 20px 6px; }
+h1 { margin: 0; font-size: 20px; }
+header p { margin: 2px 0 0; color: var(--muted); }
+
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 440px; gap: 14px; padding: 10px 20px 20px; }
+.map { min-width: 0; min-height: 0; background: #b2c5cd; border-radius: 8px; overflow: hidden; position: relative; }
+canvas { width: 100%; height: 100%; display: block; }
+
+aside > * { flex-shrink: 0; }
+aside { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.card h2 { margin: 0; font-size: 14px; }
+.hint { margin: 2px 0 6px; color: var(--muted); font-size: 12px; }
+
+/* level / view / round selectors */
+.controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; align-self: flex-start; background: var(--card); }
+.seg button { border: 0; background: transparent; padding: 6px 14px; font: inherit; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+
+/* details panel */
+#details .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+button.link { border: 0; background: none; padding: 0; font: inherit; font-size: 12px; color: var(--flavio); cursor: pointer; text-decoration: underline; }
+#details h2 { font-size: 16px; }
+#details .sub { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.bar { display: flex; height: 14px; border-radius: 3px; overflow: hidden; margin: 6px 0 4px; background: var(--line); }
+.bar i { display: block; height: 100%; }
+.bar .lula { background: var(--lula); } .bar .flavio { background: var(--flavio); }
+.row { display: flex; justify-content: space-between; }
+.row .lula { color: var(--lula); font-weight: 600; } .row .flavio { color: var(--flavio); font-weight: 600; }
+.stats { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; margin-top: 8px; color: var(--muted); }
+.stats b { color: var(--ink); font-weight: 600; text-align: right; }
+
+/* autk-plot draws SVG with fixed pixel sizes; keep them inside the card */
+#histogram svg, #scatter svg { max-width: 100%; height: auto; border: none; }
+/* Axis titles. d3 sets fill="none" on the axis group, which the titles inherit and vanish
+   unless they get their own fill. */
+.axis-label { fill: var(--muted); font-size: 11px; }
+.tick line { stroke: #e6e5e0; }
+
+@media (max-width: 900px) {
+  body { height: auto; }
+  main { grid-template-columns: 1fr; }
+  .map { height: 70vh; }
+}
+
+/* reset-view button, over the map */
+#reset-view { position: absolute; top: 10px; right: 10px; border: 0; border-radius: 6px; padding: 6px 12px;
+  background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.18); font: inherit; cursor: pointer; }
+#reset-view:hover { background: #f1f1ee; }
+
+#details .actions { display: flex; gap: 12px; }
+
+/* the table plot fills its container; the container scrolls */
+#table { height: 300px; }
