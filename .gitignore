@@ -27,3 +27,6 @@ node_modules/
 
 # Builds
 dist/
+
+# Personal working notes
+PLAN.md

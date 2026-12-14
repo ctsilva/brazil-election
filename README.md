@@ -105,7 +105,6 @@ senator, deputies) contain no presidential votes and are not used at all.
 | `web/` | The D3 pages; `web/data/` holds the small files they load (committed) |
 | `web-autark/` | The Autark version; `public/data` is a symlink to `web/data` |
 | `docs/images/` | Screenshots used in this README |
-| `PLAN.md` | Checklists of what is done and what remains |
 | `raw/` | Downloads from the TSE and IBGE, about 30 GB (not committed) |
 | `data/` | Parquet files and the DuckDB database (not committed) |
 
