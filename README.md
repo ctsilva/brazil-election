@@ -2,10 +2,11 @@
 
 Raw results from the TSE (Tribunal Superior Eleitoral) and boundaries from IBGE,
 prepared with DuckDB and shown as interactive D3 maps in the style of the NYT
-election maps.
+election maps, plus a linked-views version built with [Autark](https://autarkjs.org/)
+(`web-autark/`).
 
 **Status:** round 1 (4 October 2026) and round 2 (25 October) vote counts are
-included, along with round 2 turnout, abstention and blank/null details
+included, along with turnout, abstention and blank/null details for both rounds
 (see [Round 2](#round-2)).
 
 ## The maps
@@ -38,22 +39,46 @@ position (`cartogram.html`).
 
 ![Cartogram of votes cast by state](docs/images/cartogram.png)
 
+### More pages
+
+- `shift.html`: change in margin from round 1 to round 2 (states or municipalities; `?level=muni`)
+- `turnout.html`: turnout, abstention, or blank and null share, per round
+  (`?metric=turnout|abstention|spoiled&level=muni`)
+- `results.html`: national results table for both rounds (candidates, valid votes,
+  turnout, blank and null)
+
+See [`web/README.md`](web/README.md) for the full list.
+
+### Linked views with Autark
+
+`web-autark/` shows the same data in a WebGPU map linked to a histogram, a scatterplot and a
+table: selecting places in any of them selects them in all of them. See
+[`web-autark/README.md`](web-autark/README.md).
+
 ## Run the maps
 
-The maps are static pages with no build step:
+The D3 maps are static pages with no build step:
 
 ```sh
 cd web
 python3 -m http.server 8765    # then open http://localhost:8765
 ```
 
+The Autark version needs Node and a browser with WebGPU (a recent Chrome or Edge):
+
+```sh
+cd web-autark
+npm install
+npm run dev          # then open the URL Vite prints
+```
+
 ## Data needed to replicate the plots
 
-The pages load only three files from `web/data/` (about 5.8 MB, committed):
+The pages (D3 and Autark) load only three files from `web/data/` (about 5.8 MB, committed):
 
 | File | Size | Used for |
 |---|---|---|
-| `results.json` | 0.8 MB | Votes per candidate for every municipality and state, per round, plus candidate names |
+| `results.json` | 0.8 MB | Votes per candidate for every municipality and state, per round, plus candidate names and turnout |
 | `states.geojson` | 0.4 MB | State shapes: winner map, lead map, and the cartogram's background and circle positions |
 | `municipalities.geojson` | 4.5 MB | Municipality shapes for the municipality views |
 
@@ -64,13 +89,13 @@ To regenerate those files from scratch, the only inputs needed are:
 | Source | File | Size | Provides |
 |---|---|---|---|
 | TSE | `votacao_secao_2026_BR.zip` | 154 MB | Presidential votes per voting section for every state and overseas, plus candidate names |
+| TSE | `detalhe_votacao_munzona_2026.zip` | 3 MB | Registered voters and turnout by municipality and zone (turnout page only) |
 | IBGE | `BR_UF_2022.zip` | 13 MB | State boundaries |
 | IBGE | `BR_Municipios_2022.zip` | 194 MB | Municipality boundaries |
 
-The notebook also downloads the TSE candidate and turnout files (`votacao_candidato_munzona_2026`,
-`detalhe_votacao_munzona_2026`), but only to cross-check totals and to list candidate names
-and parties. The maps do not need them. The TSE state-level files (governor, senator,
-deputies) contain no presidential votes and are not used at all.
+The notebook also downloads the TSE candidate file (`votacao_candidato_munzona_2026`), but
+only to cross-check totals; the maps do not need it. The TSE state-level files (governor,
+senator, deputies) contain no presidential votes and are not used at all.
 
 ## Repository layout
 
@@ -78,6 +103,7 @@ deputies) contain no presidential votes and are not used at all.
 |---|---|
 | `notebooks/01-data-preparation.qmd` | The whole data pipeline, written as a worked example |
 | `web/` | The D3 pages; `web/data/` holds the small files they load (committed) |
+| `web-autark/` | The Autark version; `public/data` is a symlink to `web/data` |
 | `docs/images/` | Screenshots used in this README |
 | `PLAN.md` | Checklists of what is done and what remains |
 | `raw/` | Downloads from the TSE and IBGE, about 17 GB (not committed) |
@@ -113,10 +139,6 @@ minimum). State-level files are not fetched by the notebook.
 
 ## Known gaps
 
-- **Round 2 turnout** (abstention, blank and null rates by municipality and zone) is
-  missing: the TSE has not yet updated `detalhe_votacao_munzona_2026` and
-  `votacao_candidato_munzona_2026`, which still hold round 1 only. Round 2 vote
-  counts come from the section file.
 - **Boa Esperança do Norte (MT)** is a new municipality that is not in IBGE's 2022
   boundaries. Its votes count in state and national totals but it has no polygon on
   the municipality maps.
@@ -135,6 +157,6 @@ The round 1 copies are kept in `raw/round1/`.
 National round 2 totals from the section data: Lula 64,256,232, Flávio Bolsonaro
 59,826,041, blank 1,430,496, null 2,723,305.
 
-To pick up the remaining files, re-run the notebook (it downloads changed zips and
-re-extracts any CSV older than its zip), then reload the maps: the round selector
-reads the rounds present in `web/data/results.json` and enables itself.
+To refresh the data if the TSE re-publishes again, re-run the notebook (it downloads
+changed zips and re-extracts any CSV older than its zip), then reload the maps: the
+round selector reads the rounds present in `web/data/results.json`.
