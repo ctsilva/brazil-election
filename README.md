@@ -74,11 +74,11 @@ npm run dev          # then open the URL Vite prints
 
 ## Data needed to replicate the plots
 
-The pages (D3 and Autark) load only three files from `web/data/` (about 5.8 MB, committed):
+The pages (D3 and Autark) load only three files from `web/data/` (about 6.4 MB, committed):
 
 | File | Size | Used for |
 |---|---|---|
-| `results.json` | 0.8 MB | Votes per candidate for every municipality and state, per round, plus candidate names and turnout |
+| `results.json` | 1.4 MB | Votes per candidate for every municipality and state, per round, plus candidate names and turnout |
 | `states.geojson` | 0.4 MB | State shapes: winner map, lead map, and the cartogram's background and circle positions |
 | `municipalities.geojson` | 4.5 MB | Municipality shapes for the municipality views |
 
@@ -106,7 +106,7 @@ senator, deputies) contain no presidential votes and are not used at all.
 | `web-autark/` | The Autark version; `public/data` is a symlink to `web/data` |
 | `docs/images/` | Screenshots used in this README |
 | `PLAN.md` | Checklists of what is done and what remains |
-| `raw/` | Downloads from the TSE and IBGE, about 17 GB (not committed) |
+| `raw/` | Downloads from the TSE and IBGE, about 30 GB (not committed) |
 | `data/` | Parquet files and the DuckDB database (not committed) |
 
 ## Data preparation
@@ -160,3 +160,8 @@ National round 2 totals from the section data: Lula 64,256,232, Flávio Bolsonar
 To refresh the data if the TSE re-publishes again, re-run the notebook (it downloads
 changed zips and re-extracts any CSV older than its zip), then reload the maps: the
 round selector reads the rounds present in `web/data/results.json`.
+
+## License
+
+The code is under the [MIT License](LICENSE). The election data comes from the TSE and the
+boundaries from IBGE, both Brazilian public open data; see [Data sources](#data-sources).
